@@ -73,6 +73,9 @@ private:
     size_t mMaxBufferCount;
     // Contains known buffer ids that are valid for the pool.
     std::set<uint32_t> mBuffers;
+    // Unknown buffers fetched in a row; enough of them start a new buffer set
+    static constexpr size_t kMaxConsecutiveDrops = 4;
+    size_t mConsecutiveDrops = 0;
 
     const ui::Size mSize;
     const HalPixelFormat mPixelFormat;

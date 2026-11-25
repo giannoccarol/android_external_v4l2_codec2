@@ -258,12 +258,21 @@ void VideoFramePool::getVideoFrameTask() {
         if (bufferId) {
             ALOGV("%s(): Got buffer with id = %u", __func__, *bufferId);
 
+            if (shouldDropBuffer(*bufferId) &&
+                ++mConsecutiveDrops >= kMaxConsecutiveDrops) {
+                // Only unknown buffers come any more: the output surface was
+                // replaced, and its buffers take over from the old set.
+                ALOGI("%s(): new set of output buffers", __func__);
+                mBuffers.clear();
+            }
             if (shouldDropBuffer(*bufferId)) {
                 // We drop buffer, since we got more then needed.
                 ALOGV("%s(): Dropping allocated buffer with id = %u", __func__, *bufferId);
                 bufferId = std::nullopt;
                 block.reset();
                 err = C2_TIMED_OUT;
+            } else {
+                mConsecutiveDrops = 0;
             }
         }
     }
