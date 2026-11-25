@@ -765,6 +765,13 @@ std::pair<std::optional<struct v4l2_format>, int> V4L2Queue::getFormat() {
     memset(&format, 0, sizeof(format));
     format.type = mType;
     if (mDevice->ioctl(VIDIOC_G_FMT, &format) != 0) {
+        // A stateful decoder may refuse G_FMT on CAPTURE until it has parsed
+        // the stream headers (the V4L2 decoder interface allows -EINVAL
+        // there); until then the queue uses the format set last.
+        if (errno == EINVAL && mCurrentFormat) {
+            ALOGV("(%s)VIDIOC_G_FMT refused, using the format set last", V4L2Device::v4L2BufferTypeToString(mType));
+            return std::make_pair(mCurrentFormat, 0);
+        }
         ALOGEQ("Failed to get format");
         return std::make_pair(std::nullopt, errno);
     }
@@ -796,13 +803,12 @@ size_t V4L2Queue::allocateBuffers(size_t count, enum v4l2_memory memory) {
     // First query the number of planes in the buffers we are about to request. This should not be
     // required, but Tegra's VIDIOC_QUERYBUF will fail on output buffers if the number of specified
     // planes does not exactly match the format.
-    struct v4l2_format format = {.type = mType};
-    int ret = mDevice->ioctl(VIDIOC_G_FMT, &format);
-    if (ret) {
+    std::optional<struct v4l2_format> format = getFormat().first;
+    if (!format) {
         ALOGEQ("VIDIOC_G_FMT failed");
         return 0;
     }
-    mPlanesCount = format.fmt.pix_mp.num_planes;
+    mPlanesCount = format->fmt.pix_mp.num_planes;
     ALOG_ASSERT(mPlanesCount <= static_cast<size_t>(VIDEO_MAX_PLANES));
 
     struct v4l2_requestbuffers reqbufs;
@@ -812,7 +818,7 @@ size_t V4L2Queue::allocateBuffers(size_t count, enum v4l2_memory memory) {
     reqbufs.memory = memory;
     ALOGVQ("Requesting %zu buffers.", count);
 
-    ret = mDevice->ioctl(VIDIOC_REQBUFS, &reqbufs);
+    int ret = mDevice->ioctl(VIDIOC_REQBUFS, &reqbufs);
     if (ret) {
         ALOGEQ("VIDIOC_REQBUFS failed");
         return 0;
@@ -825,7 +831,7 @@ size_t V4L2Queue::allocateBuffers(size_t count, enum v4l2_memory memory) {
 
     // Now query all buffer information.
     for (size_t i = 0; i < reqbufs.count; i++) {
-        auto buffer = V4L2Buffer::create(mDevice, mType, mMemory, format, i);
+        auto buffer = V4L2Buffer::create(mDevice, mType, mMemory, *format, i);
 
         if (!buffer) {
             deallocateBuffers();
