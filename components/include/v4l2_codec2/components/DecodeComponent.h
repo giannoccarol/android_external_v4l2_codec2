@@ -7,6 +7,8 @@
 
 #include <atomic>
 #include <memory>
+#include <vector>
+#include <optional>
 
 #include <C2Component.h>
 #include <C2ComponentFactory.h>
@@ -67,6 +69,8 @@ protected:
 
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
     void processWork(const int32_t bitstreamId, const C2Work* work);
+    // Copies the stream headers held from CSD works in front of a frame
+    std::optional<C2ConstLinearBlock> prependPendingCsd(const C2ConstLinearBlock& linearBlock);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
 
     // Get the buffer pool.
@@ -102,6 +106,11 @@ protected:
     const std::shared_ptr<C2ComponentInterface> mIntf;
     // The pointer of component listener.
     std::shared_ptr<Listener> mListener;
+
+    // Stream headers held for the next frame (ro.vendor.v4l2_codec2.decoder.merge_csd)
+    bool mMergeCsd = false;
+    std::vector<uint8_t> mPendingCsd;
+    std::shared_ptr<C2BlockPool> mCsdBlockPool;
 
     std::unique_ptr<VideoDecoder> mDecoder;
     // The queue of works that haven't processed and sent to |mDecoder|.
