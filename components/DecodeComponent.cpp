@@ -11,7 +11,9 @@
 #include <inttypes.h>
 #include <linux/videodev2.h>
 #include <stdint.h>
+#include <string.h>
 
+#include <algorithm>
 #include <memory>
 
 #include <C2.h>
@@ -131,6 +133,8 @@ DecodeComponent::DecodeComponent(uint32_t debugStreamId, const std::string& name
       : mDebugStreamId(debugStreamId),
         mIntfImpl(intfImpl),
         mIntf(std::make_shared<SimpleInterface<DecodeInterface>>(name.c_str(), id, mIntfImpl)) {
+    // Some firmware (Venus HFI 1xx) only takes stream headers together with a frame
+    mMergeCsd = property_get_bool("ro.vendor.v4l2_codec2.decoder.merge_csd", false);
     ALOGV("%s(%s)", __func__, name.c_str());
     mIsSecure = name.find(".secure") != std::string::npos;
 }
@@ -449,6 +453,20 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         }
     }
 
+    if (mMergeCsd && (mIntfImpl->getVideoCodec() == VideoCodec::H264 ||
+                      mIntfImpl->getVideoCodec() == VideoCodec::HEVC)) {
+        // Keep the stream headers for the next frame and finish the CSD work
+        C2ReadView view = linearBlock.map().get();
+        if (view.error() != C2_OK) {
+            ALOGE("Failed to map CSD of work(%d): %d", bitstreamId, view.error());
+            reportError(C2_CORRUPTED);
+            return;
+        }
+        mPendingCsd.insert(mPendingCsd.end(), view.data(), view.data() + view.capacity());
+        onDecodeDone(bitstreamId, VideoDecoder::DecodeStatus::kOk);
+        return;
+    }
+
     processWorkBuffer(bitstreamId, linearBlock);
 }
 
@@ -457,7 +475,50 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
+    if (!mPendingCsd.empty()) {
+        std::optional<C2ConstLinearBlock> merged = prependPendingCsd(linearBlock);
+        if (!merged) {
+            reportError(C2_CORRUPTED);
+            return;
+        }
+        processWorkBuffer(bitstreamId, *merged);
+        return;
+    }
+
     processWorkBuffer(bitstreamId, linearBlock);
+}
+
+std::optional<C2ConstLinearBlock> DecodeComponent::prependPendingCsd(
+        const C2ConstLinearBlock& linearBlock) {
+    if (!mCsdBlockPool &&
+        GetCodec2BlockPool(C2BlockPool::BASIC_LINEAR, nullptr, &mCsdBlockPool) != C2_OK) {
+        ALOGE("Failed to get a linear block pool for the CSD");
+        return std::nullopt;
+    }
+
+    const size_t size = mPendingCsd.size() + linearBlock.size();
+    // As large as the input buffers: V4L2 takes no DMABUF smaller than the
+    // input queue's buffer size
+    const size_t capacity = std::max(size, mIntfImpl->getInputBufferSize());
+    std::shared_ptr<C2LinearBlock> block;
+    c2_status_t status = mCsdBlockPool->fetchLinearBlock(
+            capacity, {C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE}, &block);
+    if (status != C2_OK) {
+        ALOGE("Failed to fetch a %zu byte block for CSD and frame: %d", size, status);
+        return std::nullopt;
+    }
+
+    C2ReadView in = linearBlock.map().get();
+    C2WriteView out = block->map().get();
+    if (in.error() != C2_OK || out.error() != C2_OK) {
+        ALOGE("Failed to map the blocks for CSD and frame");
+        return std::nullopt;
+    }
+    memcpy(out.data(), mPendingCsd.data(), mPendingCsd.size());
+    memcpy(out.data() + mPendingCsd.size(), in.data(), linearBlock.size());
+    mPendingCsd.clear();
+
+    return block->share(0, size, C2Fence());
 }
 
 void DecodeComponent::processWorkBuffer(const int32_t bitstreamId,
