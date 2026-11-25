@@ -10,7 +10,11 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
+#include <vector>
+
+#include <linux/videodev2.h>
 
 #include <base/callback.h>
 #include <base/memory/weak_ptr.h>
@@ -46,6 +50,7 @@ public:
 
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
     void drain(DecodeCB drainCb) override;
+    void setDroppedCb(DroppedCB droppedCb) override { mDroppedCb = std::move(droppedCb); }
     void flush() override;
 
 private:
@@ -95,6 +100,8 @@ private:
 
     std::optional<size_t> getNumOutputBuffers();
     std::optional<struct v4l2_format> getFormatInfo();
+    bool restartOutputQueue();
+    std::optional<size_t> findStaleSlot();
     Rect getVisibleRect(const ui::Size& codedSize);
     bool sendV4L2DecoderCmd(bool start);
     bool tryV4L2DecoderCmd(bool start);
@@ -136,6 +143,26 @@ private:
     OutputCB mOutputCb;
     DecodeCB mDrainCb;
     ErrorCB mErrorCb;
+    DroppedCB mDroppedCb;
+    // Bitstreams decoded whose frame has not come out yet
+    std::set<int32_t> mDecodedIds;
+    // Set by a queue restart until a keyframe is decoded
+    bool mSkipUntilKeyframe = false;
+
+    // V4L2 output buffers allocated, and frames the pool provides
+    static constexpr size_t kMaxOutputBuffers = 32;
+    size_t mNumFrames = 0;
+    // V4L2 output buffers handed out so far
+    size_t mSlotsUsed = 0;
+    // V4L2_CID_VENUS_HELD_CAPTURE_BUFS: bitmask of buffers held as references
+    static constexpr uint32_t kHeldCaptureBufsCid = V4L2_CID_USER_BASE + 0x1240;
+    // Without it: H.264 refers back at most this many frames, ignoring
+    // long-term references
+    static constexpr uint64_t kMaxReferenceFrames = 16;
+    uint64_t mDecodeSeq = 0;
+    std::vector<uint64_t> mSlotLastDecoded;
+    // A frame of a new set that waits for a V4L2 buffer to become stale
+    std::optional<VideoFramePool::FrameWithBlockId> mWaitingFrame;
 
     ui::Size mCodedSize;
     Rect mVisibleRect;
@@ -155,6 +182,9 @@ private:
     std::map<size_t, size_t> mBlockIdToV4L2Id;
 
     State mState = State::Idle;
+
+    // mVisibleRect was read again at the first decoded frame
+    bool mVisibleRectFromFrame = false;
 
     scoped_refptr<::base::SequencedTaskRunner> mTaskRunner;
 
