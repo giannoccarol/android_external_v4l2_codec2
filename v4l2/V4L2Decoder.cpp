@@ -317,6 +317,7 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     }
     mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
     mVisibleRect = getVisibleRect(mCodedSize);
+    mVisibleRectFromFrame = false;
 
     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
           toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
@@ -327,16 +328,22 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
 
     mFrameAtDevice.clear();
     mBlockIdToV4L2Id.clear();
+    mWaitingFrame.reset();
     while (!mReuseFrameQueue.empty()) {
         mReuseFrameQueue.pop();
     }
 
-    const size_t adjustedNumOutputBuffers =
-            mOutputQueue->allocateBuffers(*numOutputBuffers, memory);
+    // More V4L2 buffers than frames: a new set of frames (a new output
+    // surface) takes spare ones while the device may still reference the old.
+    mNumFrames = *numOutputBuffers;
+    const size_t adjustedNumOutputBuffers = mOutputQueue->allocateBuffers(
+            std::max(*numOutputBuffers, kMaxOutputBuffers), memory);
     if (adjustedNumOutputBuffers == 0) {
         ALOGE("Failed to allocate output buffer.");
         return false;
     }
+    mSlotsUsed = 0;
+    mSlotLastDecoded.assign(adjustedNumOutputBuffers, 0);
 
     ALOGV("Allocated %zu output buffers.", adjustedNumOutputBuffers);
     if (!mOutputQueue->streamon()) {
@@ -550,6 +557,7 @@ void V4L2Decoder::flush() {
         std::move(item.second).Run(VideoDecoder::DecodeStatus::kAborted);
     }
     mPendingDecodeCbs.clear();
+    mDecodedIds.clear();
     if (mDrainCb) {
         std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
     }
@@ -573,6 +581,8 @@ void V4L2Decoder::flush() {
         mReuseFrameQueue.push(std::make_pair(blockId, std::move(frame)));
     }
     mFrameAtDevice.clear();
+    // The flush drops every reference the device held.
+    mDecodeSeq += kMaxReferenceFrames;
 
     mInputQueue->streamoff();
 
@@ -637,6 +647,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
             ALOGW("Callback is already abandoned.");
             continue;
         }
+        mDecodedIds.insert(id);
         std::move(it->second).Run(VideoDecoder::DecodeStatus::kOk);
         mPendingDecodeCbs.erase(it);
     }
@@ -663,14 +674,38 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
               bufferId, bitstreamId, bytesUsed, isLast);
 
         // Get the corresponding VideoFrame of the dequeued buffer.
+        mDecodedIds.erase(bitstreamId);
         auto it = mFrameAtDevice.find(bufferId);
-        if (it == mFrameAtDevice.end() && isLast) continue;
-        ALOG_ASSERT(it != mFrameAtDevice.end(), "buffer %zu is not found at mFrameAtDevice",
-                    bufferId);
+        if (it == mFrameAtDevice.end()) {
+            // Venus hands the initial EOS buffer back at a resolution change
+            // without V4L2_BUF_FLAG_LAST; there is no frame to return for it.
+            if (!isLast) ALOGW("buffer %zu is not found at mFrameAtDevice, skipping", bufferId);
+            continue;
+        }
         auto frame = std::move(it->second);
         mFrameAtDevice.erase(it);
 
-        if (bytesUsed > 0) {
+        bool skip = false;
+        if (bytesUsed > 0 && bufferId < mSlotLastDecoded.size()) {
+            mSlotLastDecoded[bufferId] = ++mDecodeSeq;
+        }
+        if (bytesUsed > 0 && mSkipUntilKeyframe) {
+            // Frames after a queue restart lack their references until the
+            // next keyframe: drop them instead of showing garbage.
+            if (dequeuedBuffer->isKeyframe()) {
+                mSkipUntilKeyframe = false;
+            } else {
+                skip = true;
+                if (mDroppedCb) mDroppedCb.Run(bitstreamId);
+            }
+        }
+
+        if (bytesUsed > 0 && !skip) {
+            if (!mVisibleRectFromFrame) {
+                // Some drivers know the crop only once a frame is decoded
+                mVisibleRect = getVisibleRect(mCodedSize);
+                mVisibleRectFromFrame = true;
+            }
             ALOGV("Send output frame(bitstreamId=%d) to client", bitstreamId);
             frame->setBitstreamId(bitstreamId);
             frame->setVisibleRect(mVisibleRect);
@@ -762,11 +797,9 @@ bool V4L2Decoder::changeResolution() {
     mVideoFramePool.reset();
     // Use flexible pixel 420 format YCBCR_420_888 for 8-bit and P010 for 10-bit.
     const std::optional<struct v4l2_format> format = getFormatInfo();
-    HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
-                                          ? HalPixelFormat::YCBCR_P010
-                                          : HalPixelFormat::YCBCR_420_888;
-    mVideoFramePool =
-            mGetPoolCb.Run(mCodedSize, outputFormat, mOutputQueue->allocatedBuffersCount());
+    HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ?
+            HalPixelFormat::YCBCR_P010 : HalPixelFormat::YCBCR_420_888;
+    mVideoFramePool = mGetPoolCb.Run(mCodedSize, outputFormat, mNumFrames);
     if (!mVideoFramePool) {
         ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
         return false;
@@ -811,8 +844,16 @@ void V4L2Decoder::tryFetchVideoFrame() {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     if (!mVideoFramePool) {
-        ALOGE("mVideoFramePool is null, failed to get the instance after resolution change?");
-        onError();
+        // A driver may hand back the initial EOS buffer before the resolution
+        // change event is dequeued (Venus does); the pool comes with that event.
+        ALOGV("No VideoFramePool yet, waiting for the resolution change");
+        return;
+    }
+
+    if (mWaitingFrame) {
+        std::optional<VideoFramePool::FrameWithBlockId> frame = std::move(mWaitingFrame);
+        mWaitingFrame.reset();
+        onVideoFrameReady(std::move(frame));
         return;
     }
 
@@ -876,17 +917,40 @@ void V4L2Decoder::onVideoFrameReady(
             tryFetchVideoFrame();
             return;
         }
-    } else if (mBlockIdToV4L2Id.size() < mOutputQueue->allocatedBuffersCount()) {
+    } else if (mSlotsUsed < mOutputQueue->allocatedBuffersCount()) {
         // If this is the first time we see this block, give it the next
-        // available V4L2 buffer.
-        const size_t v4l2BufferId = mBlockIdToV4L2Id.size();
+        // unused V4L2 buffer.
+        const size_t v4l2BufferId = mSlotsUsed++;
         mBlockIdToV4L2Id.emplace(blockId, v4l2BufferId);
         outputBuffer = mOutputQueue->getFreeBuffer(v4l2BufferId);
         ALOG_ASSERT(v4l2BufferId == outputBuffer->bufferId());
+    } else if (std::optional<size_t> slot = findStaleSlot()) {
+        // A new set of blocks: reuse a V4L2 buffer whose last frame is too
+        // old to be a reference any more.
+        for (auto it = mBlockIdToV4L2Id.begin(); it != mBlockIdToV4L2Id.end();) {
+            if (it->second == *slot)
+                it = mBlockIdToV4L2Id.erase(it);
+            else
+                ++it;
+        }
+        mBlockIdToV4L2Id.emplace(blockId, *slot);
+        outputBuffer = mOutputQueue->getFreeBuffer(*slot);
+    } else if (!mFrameAtDevice.empty()) {
+        // Every free V4L2 buffer may still be a reference. Decoding into the
+        // queued ones ages them; try again after the next decoded frame.
+        ALOGV("%s(): no stale V4L2 buffer for blockId=%u yet", __func__, blockId);
+        mWaitingFrame = std::make_pair(std::move(frame), blockId);
+        return;
     } else {
-        // If this happens, this is a bug in VideoFramePool. It should never
-        // provide more blocks than we have V4L2 buffers.
-        ALOGE("Got more different blocks than we have V4L2 buffers for.");
+        // Nothing queued that could age a buffer: restart the V4L2 output
+        // queue, which makes the device release its references.
+        if (!restartOutputQueue()) {
+            onError();
+            return;
+        }
+        mSlotsUsed = 1;
+        mBlockIdToV4L2Id.emplace(blockId, 0);
+        outputBuffer = mOutputQueue->getFreeBuffer(0);
     }
 
     if (!outputBuffer) {
@@ -930,18 +994,82 @@ std::optional<size_t> V4L2Decoder::getNumOutputBuffers() {
     return ctrl.value + kNumExtraOutputBuffers;
 }
 
+std::optional<size_t> V4L2Decoder::findStaleSlot() {
+    // Venus reports the buffers its firmware still holds as references
+    struct v4l2_control ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.id = kHeldCaptureBufsCid;
+    const bool haveHeld = mDevice->ioctl(VIDIOC_G_CTRL, &ctrl) == 0;
+    const uint32_t held = static_cast<uint32_t>(ctrl.value);
+
+    std::optional<size_t> best;
+    for (const auto& [blockId, slot] : mBlockIdToV4L2Id) {
+        if (mFrameAtDevice.count(slot)) continue;
+        if (haveHeld) {
+            if (slot < 32 && (held & (1u << slot))) continue;
+        } else if (mDecodeSeq - mSlotLastDecoded[slot] < kMaxReferenceFrames) {
+            continue;
+        }
+        if (!best || mSlotLastDecoded[slot] < mSlotLastDecoded[*best]) best = slot;
+    }
+    return best;
+}
+
+bool V4L2Decoder::restartOutputQueue() {
+    ALOGW("Output buffers replaced, restarting the V4L2 queues");
+    const size_t count = mOutputQueue->allocatedBuffersCount();
+
+    // As a flush: the bitstream queued at the device is dropped with the
+    // old output buffers, and decoding resumes at the next request.
+    for (auto& item : mPendingDecodeCbs) {
+        std::move(item.second).Run(VideoDecoder::DecodeStatus::kAborted);
+    }
+    mPendingDecodeCbs.clear();
+
+    mDevice->stopPolling();
+    mOutputQueue->streamoff();
+    mInputQueue->streamoff();
+    // Decoded but not output: their frames are lost with the old buffers.
+    for (int32_t id : mDecodedIds) {
+        if (mDroppedCb) mDroppedCb.Run(id);
+    }
+    mDecodedIds.clear();
+    mSkipUntilKeyframe = true;
+    mFrameAtDevice.clear();
+    mBlockIdToV4L2Id.clear();
+    mWaitingFrame.reset();
+    mSlotsUsed = 0;
+    while (!mReuseFrameQueue.empty()) mReuseFrameQueue.pop();
+    mOutputQueue->deallocateBuffers();
+
+    if (mOutputQueue->allocateBuffers(count, V4L2_MEMORY_DMABUF) == 0) {
+        ALOGE("Failed to allocate output buffers.");
+        return false;
+    }
+    mSlotLastDecoded.assign(count, 0);
+    if (!mInputQueue->streamon() || !mOutputQueue->streamon()) {
+        ALOGE("Failed to streamon the queues.");
+        return false;
+    }
+    if (!mDevice->startPolling(mTaskRunner,
+                               ::base::BindRepeating(&V4L2Decoder::serviceDeviceTask, mWeakThis),
+                               ::base::BindRepeating(&V4L2Decoder::onError, mWeakThis))) {
+        ALOGE("Failed to start polling V4L2 device.");
+        return false;
+    }
+    mTaskRunner->PostTask(FROM_HERE,
+                          ::base::BindOnce(&V4L2Decoder::pumpDecodeRequest, mWeakThis));
+    return true;
+}
+
 std::optional<struct v4l2_format> V4L2Decoder::getFormatInfo() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
-    struct v4l2_format format;
-    memset(&format, 0, sizeof(format));
-    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    if (mDevice->ioctl(VIDIOC_G_FMT, &format) != 0) {
-        ALOGE("ioctl() failed: VIDIOC_G_FMT");
-        return std::nullopt;
-    }
-
+    // Through the queue, which knows the format it set if the driver refuses
+    // G_FMT before the stream headers
+    std::optional<struct v4l2_format> format = mOutputQueue->getFormat().first;
+    if (!format) ALOGE("ioctl() failed: VIDIOC_G_FMT");
     return format;
 }
 
