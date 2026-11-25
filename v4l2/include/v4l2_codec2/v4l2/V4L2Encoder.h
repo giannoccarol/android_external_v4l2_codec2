@@ -162,6 +162,9 @@ private:
 
     // Whether we need to manually cache and prepend SPS and PPS to IDR frames.
     bool mInjectParamsBeforeIDR = false;
+    // Whether the bitstream queue uses driver-allocated (MMAP) buffers, the payload of which is
+    // copied into a fetched output block when dequeued.
+    bool mOutputMmap = false;
     // The latest cached SPS and PPS (without H.264 start code).
     std::vector<uint8_t> mCachedSPS;
     std::vector<uint8_t> mCachedPPS;
