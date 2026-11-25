@@ -46,6 +46,7 @@ cc_binary {
 
     cflags: [
         "-DV4L2_CODEC2_SERVICE_V4L2_STORE",
+        "-DLOG_NDEBUG=1",
     ],
 
     init_rc: ["android.hardware.media.c2-service-v4l2.rc"],

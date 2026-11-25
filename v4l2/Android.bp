@@ -51,6 +51,7 @@ cc_library {
     cflags: [
       "-Werror",
       "-Wall",
+      "-DLOG_NDEBUG=1",  // no per-frame verbose logs
       "-Wno-unused-parameter",  // needed for libchrome/base codes
       "-Wthread-safety",
     ],

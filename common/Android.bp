@@ -48,5 +48,6 @@ cc_library {
     cflags: [
       "-Werror",
       "-Wall",
+      "-DLOG_NDEBUG=1",  // no per-frame verbose logs
     ],
 }
