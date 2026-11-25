@@ -31,12 +31,15 @@ public:
     using DecodeCB = ::base::OnceCallback<void(DecodeStatus)>;
     using OutputCB = ::base::RepeatingCallback<void(std::unique_ptr<VideoFrame>)>;
     using ErrorCB = ::base::RepeatingCallback<void()>;
+    // A decoded bitstream whose frame was lost and will not be output
+    using DroppedCB = ::base::RepeatingCallback<void(int32_t bitstreamId)>;
 
     virtual ~VideoDecoder();
 
     virtual void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) = 0;
     virtual void drain(DecodeCB drainCb) = 0;
     virtual void flush() = 0;
+    virtual void setDroppedCb(DroppedCB) {}
 };
 
 }  // namespace android

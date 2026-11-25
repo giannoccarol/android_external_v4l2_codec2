@@ -510,6 +510,19 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
     }
 }
 
+void DecodeComponent::onFrameDropped(int32_t bitstreamId) {
+    ALOGV("%s(bitstreamId=%d)", __func__, bitstreamId);
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    auto it = mWorksAtDecoder.find(bitstreamId);
+    if (it == mWorksAtDecoder.end()) return;
+    C2Work* work = it->second.get();
+    work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(
+            work->worklets.front()->output.flags | C2FrameData::FLAG_DROP_FRAME);
+    mOutputBitstreamIds.push(bitstreamId);
+    pumpReportWork();
+}
+
 void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     ALOGV("%s(bitstreamId=%d)", __func__, frame->getBitstreamId());
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());

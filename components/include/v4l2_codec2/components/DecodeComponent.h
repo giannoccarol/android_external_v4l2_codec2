@@ -79,6 +79,7 @@ protected:
     // Finish callbacks of each method.
     void onOutputFrameReady(std::unique_ptr<VideoFrame> frame);
     void onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStatus status);
+    void onFrameDropped(int32_t bitstreamId);
     void onDrainDone(VideoDecoder::DecodeStatus status);
     void onFlushDone();
 
