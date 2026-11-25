@@ -8,6 +8,7 @@
 #include <v4l2_codec2/v4l2/V4L2Encoder.h>
 
 #include <stdint.h>
+#include <string.h>
 #include <optional>
 #include <vector>
 
@@ -831,6 +832,18 @@ bool V4L2Encoder::enqueueOutputBuffer() {
         return false;
     }
 
+    size_t bufferId = buffer->bufferId();
+
+    if (mOutputMmap) {
+        if (!std::move(*buffer).queueMMap()) {
+            ALOGE("Failed to queue output buffer using QueueMMap");
+            onError();
+            return false;
+        }
+        ALOGV("%s(): Queued buffer in output queue (bufferId: %zu)", __func__, bufferId);
+        return true;
+    }
+
     std::unique_ptr<BitstreamBuffer> bitstreamBuffer;
     mFetchOutputBufferCb.Run(mOutputBufferSize, &bitstreamBuffer);
     if (!bitstreamBuffer) {
@@ -838,8 +851,6 @@ bool V4L2Encoder::enqueueOutputBuffer() {
         onError();
         return false;
     }
-
-    size_t bufferId = buffer->bufferId();
 
     std::vector<int> fds;
     fds.push_back(bitstreamBuffer->dmabuf->handle()->data[0]);
@@ -931,14 +942,32 @@ bool V4L2Encoder::dequeueOutputBuffer() {
           ", bufferId: %zu, data size: %zu, EOS: %d)",
           timestamp.InMicroseconds(), buffer->bufferId(), encodedDataSize, buffer->isLast());
 
-    if (!mOutputBuffers[buffer->bufferId()]) {
-        ALOGE("Failed to find output block associated with output buffer");
-        onError();
-        return false;
+    std::unique_ptr<BitstreamBuffer> bitstreamBuffer;
+    if (mOutputMmap) {
+        if (encodedDataSize > 0) {
+            mFetchOutputBufferCb.Run(encodedDataSize, &bitstreamBuffer);
+            if (!bitstreamBuffer || !bitstreamBuffer->dmabuf) {
+                ALOGE("Failed to fetch output block");
+                onError();
+                return false;
+            }
+            const uint8_t* src = static_cast<const uint8_t*>(buffer->getPlaneMapping(0));
+            C2WriteView writeView = bitstreamBuffer->dmabuf->map().get();
+            if (!src || writeView.error() != C2_OK || writeView.size() < encodedDataSize) {
+                ALOGE("Failed to copy encoded data out of output buffer");
+                onError();
+                return false;
+            }
+            memcpy(writeView.data(), src + buffer->getPlaneDataOffset(0), encodedDataSize);
+        }
+    } else {
+        if (!mOutputBuffers[buffer->bufferId()]) {
+            ALOGE("Failed to find output block associated with output buffer");
+            onError();
+            return false;
+        }
+        bitstreamBuffer = std::move(mOutputBuffers[buffer->bufferId()]);
     }
-
-    std::unique_ptr<BitstreamBuffer> bitstreamBuffer =
-            std::move(mOutputBuffers[buffer->bufferId()]);
     if (encodedDataSize > 0) {
         if (!mInjectParamsBeforeIDR) {
             // No need to inject SPS or PPS before IDR frames, we can just return the buffer as-is.
@@ -1030,10 +1059,19 @@ bool V4L2Encoder::createOutputBuffers() {
 
     // No memory is allocated here, we just generate a list of buffers on the output queue, which
     // will hold memory handles to the real buffers.
+    // Drivers that can only use buffers registered with the firmware before streaming starts
+    // refuse DMABUF here; fall back to driver-allocated buffers and copy the payload out.
+    mOutputMmap = false;
     if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_DMABUF) <
         kOutputBufferCount) {
-        ALOGE("Failed to create V4L2 output buffers.");
-        return false;
+        mOutputQueue->deallocateBuffers();
+        if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_MMAP) <
+            kOutputBufferCount) {
+            ALOGE("Failed to create V4L2 output buffers.");
+            return false;
+        }
+        mOutputMmap = true;
+        ALOGI("Using MMAP output buffers");
     }
 
     mOutputBuffers.resize(mOutputQueue->allocatedBuffersCount());

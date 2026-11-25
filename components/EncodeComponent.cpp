@@ -813,7 +813,7 @@ void EncodeComponent::fetchOutputBlock(uint32_t size, std::unique_ptr<BitstreamB
     std::shared_ptr<C2LinearBlock> block;
     c2_status_t status = mOutputBlockPool->fetchLinearBlock(
             size,
-            C2MemoryUsage(C2MemoryUsage::CPU_READ |
+            C2MemoryUsage(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE |
                           static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)),
             &block);
     if (status != C2_OK) {
