@@ -5,8 +5,13 @@
 #ifndef ANDROID_V4L2_CODEC2_COMMON_FORMAT_CONVERTER_H
 #define ANDROID_V4L2_CODEC2_COMMON_FORMAT_CONVERTER_H
 
+#include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <queue>
+#include <thread>
 #include <vector>
 
 #include <C2Buffer.h>
@@ -17,6 +22,7 @@
 
 namespace android {
 
+class GLConverter;
 class GraphicBuffer;
 
 // ImplDefinedToRGBXMap can provide the layout for RGB-backed IMPLEMENTATION_DEFINED format case,
@@ -44,7 +50,7 @@ private:
 
 class FormatConverter {
 public:
-    ~FormatConverter() = default;
+    ~FormatConverter();
 
     FormatConverter(const FormatConverter&) = delete;
     FormatConverter& operator=(const FormatConverter&) = delete;
@@ -96,15 +102,53 @@ private:
     // Allocate a set of graphic blocks with |mCodedSize| and |mOutFormat| for format conversion.
     c2_status_t allocateBuffers(uint32_t count);
 
+    // Convert an ABGR frame to |mOutFormat| (NV12 or I420) on several threads. Each thread takes
+    // bands of rows, copies them from the source mapping into its own cached scratch buffer and
+    // converts from there, so the source is read exactly once with plain bulk copies.
+    void convertABGR(const uint8_t* src, int srcStride, uint8_t* dstY, int dstStrideY,
+                     uint8_t* dstU, int dstStrideU, uint8_t* dstV, int dstStrideV,
+                     uint8_t* dstUV, int dstStrideUV);
+    // Convert the rows of band |band| (see convertABGR()) using |scratch|.
+    void convertABGRBand(int band, std::vector<uint8_t>* scratch);
+    // Run |mBandJob| on the worker threads and the calling thread until all bands are done.
+    void runBands();
+    void workerLoop(size_t workerIndex);
+
+    // Worker threads for convertABGR(), started on first use.
+    std::vector<std::thread> mWorkers;
+    std::mutex mWorkerLock;
+    std::condition_variable mWorkerCv;
+    std::condition_variable mDoneCv;
+    uint64_t mJobGeneration = 0;  // Incremented for every frame handed to the workers.
+    size_t mWorkersBusy = 0;
+    bool mStopWorkers = false;
+    std::atomic<int> mNextBand{0};
+    int mBandCount = 0;
+    std::vector<std::vector<uint8_t>> mScratch;  // One cached scratch buffer per thread.
+    // Parameters of the frame being converted by convertABGR().
+    struct {
+        const uint8_t* src;
+        int srcStride;
+        uint8_t* dstY;
+        int dstStrideY;
+        uint8_t* dstU;
+        int dstStrideU;
+        uint8_t* dstV;
+        int dstStrideV;
+        uint8_t* dstUV;
+        int dstStrideUV;
+    } mBandJob;
+
     // The array of block entries.
     std::vector<std::unique_ptr<BlockEntry>> mGraphicBlocks;
     // The queue of recording the raw pointers of available graphic blocks. The consumed block will
     // be popped on convertBlock(), and returned block will be pushed on returnBlock().
     std::queue<BlockEntry*> mAvailableQueue;
-    // The temporary U/V plane memory allocation for ABGR to NV12 conversion. They should be
-    // allocated on initialize().
-    std::unique_ptr<uint8_t[]> mTempPlaneU;
-    std::unique_ptr<uint8_t[]> mTempPlaneV;
+
+    // GPU converter for RGBA input, created on the first RGBA frame. Null when the GPU path is
+    // unavailable or failed, in which case RGBA frames are converted on the CPU.
+    std::unique_ptr<GLConverter> mGLConverter;
+    bool mGLConverterTried = false;
 
     // The output pixel format.
     VideoPixelFormat mOutFormat = VideoPixelFormat::UNKNOWN;

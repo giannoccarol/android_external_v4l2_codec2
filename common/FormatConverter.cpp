@@ -10,6 +10,7 @@
 
 #include <inttypes.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -22,6 +23,7 @@
 #include <utils/Log.h>
 #include <utils/Trace.h>
 
+#include <v4l2_codec2/common/GLConverter.h>
 #include <v4l2_codec2/common/VideoTypes.h>  // for HalPixelFormat
 
 using android::hardware::graphics::common::V1_0::BufferUsage;
@@ -121,11 +123,6 @@ c2_status_t FormatConverter::initialize(VideoPixelFormat outFormat, const ui::Si
     mVisibleSize = visibleSize;
     mCodedSize = codedSize;
 
-    mTempPlaneU =
-            std::unique_ptr<uint8_t[]>(new uint8_t[mVisibleSize.width * mVisibleSize.height / 4]);
-    mTempPlaneV =
-            std::unique_ptr<uint8_t[]>(new uint8_t[mVisibleSize.width * mVisibleSize.height / 4]);
-
     // Allocate graphic blocks for format conversion.
     uint32_t requested_buffer_count = std::max(1u, inputCount);
     c2_status_t status = allocateBuffers(requested_buffer_count);
@@ -181,6 +178,32 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
                                           const C2ConstGraphicBlock& inputBlock,
                                           C2ConstGraphicBlock* convertedBlock) {
     ATRACE_CALL();
+    if (mOutFormat == VideoPixelFormat::NV12 && isReady()) {
+        uint32_t width, height, format, stride, igbpSlot, generation;
+        uint64_t usage, igbpId;
+        _UnwrapNativeCodec2GrallocMetadata(inputBlock.handle(), &width, &height, &format, &usage,
+                                           &stride, &generation, &igbpId, &igbpSlot);
+        if (format == HAL_PIXEL_FORMAT_RGBA_8888 || format == HAL_PIXEL_FORMAT_RGBX_8888) {
+            if (!mGLConverterTried) {
+                mGLConverterTried = true;
+                mGLConverter = GLConverter::create();
+            }
+            if (mGLConverter) {
+                BlockEntry* entry = mAvailableQueue.front();
+                if (mGLConverter->convertToNV12(inputBlock, entry->mBlock, mVisibleSize,
+                                                mCodedSize)) {
+                    entry->mAssociatedFrameIndex = frameIndex;
+                    mAvailableQueue.pop();
+                    *convertedBlock = entry->mBlock->share(
+                            C2Rect(mVisibleSize.width, mVisibleSize.height), C2Fence());
+                    return C2_OK;
+                }
+                ALOGW("GPU conversion failed, converting on the CPU from now on");
+                mGLConverter.reset();
+            }
+        }
+    }
+
     const C2GraphicView& inputView = inputBlock.map().get();
     C2PlanarLayout inputLayout = inputView.layout();
 
@@ -293,22 +316,13 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
 
         switch (convertMap(inputFormat, mOutFormat)) {
         case convertMap(VideoPixelFormat::ABGR, VideoPixelFormat::I420):
-            libyuv::ABGRToI420(srcRGB, srcStrideRGB, dstY, dstStrideY, dstU, dstStrideU, dstV,
-                               dstStrideV, mVisibleSize.width, mVisibleSize.height);
+            convertABGR(srcRGB, srcStrideRGB, dstY, dstStrideY, dstU, dstStrideU, dstV, dstStrideV,
+                        nullptr, 0);
             break;
-        case convertMap(VideoPixelFormat::ABGR, VideoPixelFormat::NV12): {
-            // There is no libyuv function to convert ABGR to NV12. Therefore, we first convert to
-            // I420 on dst-Y plane and temporary U/V plane. Then we copy U and V pixels from
-            // temporary planes to dst-UV interleavedly.
-            const int tempStride = mVisibleSize.width / 2;
-            libyuv::ABGRToI420(srcRGB, srcStrideRGB, dstY, dstStrideY, mTempPlaneU.get(),
-                               tempStride, mTempPlaneV.get(), tempStride, mVisibleSize.width,
-                               mVisibleSize.height);
-            libyuv::MergeUVPlane(mTempPlaneU.get(), tempStride, mTempPlaneV.get(), tempStride,
-                                 dstUV, dstStrideUV, mVisibleSize.width / 2,
-                                 mVisibleSize.height / 2);
+        case convertMap(VideoPixelFormat::ABGR, VideoPixelFormat::NV12):
+            convertABGR(srcRGB, srcStrideRGB, dstY, dstStrideY, nullptr, 0, nullptr, 0, dstUV,
+                        dstStrideUV);
             break;
-        }
         default:
             ALOGE("Unsupported pixel format conversion from %s to %s",
                   videoPixelFormatToString(inputFormat).c_str(),
@@ -328,6 +342,105 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
     *convertedBlock =
             outputBlock->share(C2Rect(mVisibleSize.width, mVisibleSize.height), C2Fence());
     return C2_OK;
+}
+
+namespace {
+// Rows per band handed to a conversion thread. Even, so chroma rows never straddle two bands, and
+// small enough (16 rows of 1080 RGBA pixels are ~69 KiB) that a band stays in the cache between
+// copying it in and converting it.
+constexpr int kBandRows = 16;
+// Threads converting ABGR frames, including the encoder thread itself.
+constexpr size_t kConvertThreads = 4;
+}  // namespace
+
+FormatConverter::~FormatConverter() {
+    {
+        std::lock_guard<std::mutex> lock(mWorkerLock);
+        mStopWorkers = true;
+    }
+    mWorkerCv.notify_all();
+    for (auto& worker : mWorkers) worker.join();
+}
+
+void FormatConverter::convertABGR(const uint8_t* src, int srcStride, uint8_t* dstY,
+                                  int dstStrideY, uint8_t* dstU, int dstStrideU, uint8_t* dstV,
+                                  int dstStrideV, uint8_t* dstUV, int dstStrideUV) {
+    ATRACE_CALL();
+    mBandJob = {src, srcStride, dstY, dstStrideY, dstU, dstStrideU, dstV, dstStrideV,
+                dstUV, dstStrideUV};
+    mBandCount = (mVisibleSize.height + kBandRows - 1) / kBandRows;
+    mNextBand.store(0);
+
+    if (mScratch.empty()) {
+        mScratch.resize(kConvertThreads);
+        for (auto& scratch : mScratch) scratch.resize(mVisibleSize.width * 4 * kBandRows);
+        for (size_t i = 1; i < kConvertThreads; ++i) {
+            mWorkers.emplace_back(&FormatConverter::workerLoop, this, i);
+        }
+    }
+    runBands();
+}
+
+void FormatConverter::runBands() {
+    {
+        std::lock_guard<std::mutex> lock(mWorkerLock);
+        mJobGeneration++;
+        mWorkersBusy = mWorkers.size();
+    }
+    mWorkerCv.notify_all();
+
+    for (int band; (band = mNextBand.fetch_add(1)) < mBandCount;) {
+        convertABGRBand(band, &mScratch[0]);
+    }
+
+    std::unique_lock<std::mutex> lock(mWorkerLock);
+    mDoneCv.wait(lock, [this] { return mWorkersBusy == 0; });
+}
+
+void FormatConverter::workerLoop(size_t workerIndex) {
+    uint64_t seenGeneration = 0;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(mWorkerLock);
+            mWorkerCv.wait(lock,
+                           [&] { return mStopWorkers || mJobGeneration != seenGeneration; });
+            if (mStopWorkers) return;
+            seenGeneration = mJobGeneration;
+        }
+        for (int band; (band = mNextBand.fetch_add(1)) < mBandCount;) {
+            convertABGRBand(band, &mScratch[workerIndex]);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mWorkerLock);
+            if (--mWorkersBusy == 0) mDoneCv.notify_one();
+        }
+    }
+}
+
+void FormatConverter::convertABGRBand(int band, std::vector<uint8_t>* scratch) {
+    const int width = mVisibleSize.width;
+    const int firstRow = band * kBandRows;
+    const int rows = std::min(kBandRows, mVisibleSize.height - firstRow);
+    const int rowBytes = width * 4;
+    uint8_t* tmp = scratch->data();
+
+    const uint8_t* src = mBandJob.src + static_cast<ptrdiff_t>(firstRow) * mBandJob.srcStride;
+    for (int r = 0; r < rows; ++r) {
+        memcpy(tmp + r * rowBytes, src + static_cast<ptrdiff_t>(r) * mBandJob.srcStride, rowBytes);
+    }
+
+    uint8_t* dstY = mBandJob.dstY + static_cast<ptrdiff_t>(firstRow) * mBandJob.dstStrideY;
+    const ptrdiff_t chromaRow = firstRow / 2;
+    if (mBandJob.dstUV) {
+        libyuv::ABGRToNV12(tmp, rowBytes, dstY, mBandJob.dstStrideY,
+                           mBandJob.dstUV + chromaRow * mBandJob.dstStrideUV, mBandJob.dstStrideUV,
+                           width, rows);
+    } else {
+        libyuv::ABGRToI420(tmp, rowBytes, dstY, mBandJob.dstStrideY,
+                           mBandJob.dstU + chromaRow * mBandJob.dstStrideU, mBandJob.dstStrideU,
+                           mBandJob.dstV + chromaRow * mBandJob.dstStrideV, mBandJob.dstStrideV,
+                           width, rows);
+    }
 }
 
 c2_status_t FormatConverter::returnBlock(uint64_t frameIndex) {
