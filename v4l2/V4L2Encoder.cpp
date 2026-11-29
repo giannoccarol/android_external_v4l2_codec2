@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include <optional>
 #include <vector>
 
@@ -797,7 +798,13 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
         buffer->setPlaneDataOffset(0, planes[0].mOffset);
         bytesUsed += planes[0].mOffset;
         // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
-        buffer->setPlaneSize(0, bytesUsed);
+        // The length is the size of the whole dma-buf: the driver may require more than the
+        // tightly packed frame (Venus wants its page-aligned sizeimage), and the allocator
+        // rounds the buffer up to pages anyway.
+        size_t length = bytesUsed;
+        const off_t dmabufSize = lseek(fds[0], 0, SEEK_END);
+        if (dmabufSize > 0 && static_cast<size_t>(dmabufSize) > length) length = dmabufSize;
+        buffer->setPlaneSize(0, length);
         buffer->setPlaneBytesUsed(0, bytesUsed);
         // We only have one memory plane so we shall submit only one FD. The others are duplicates
         // of the first one anyway.
