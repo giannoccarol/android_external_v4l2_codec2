@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -151,6 +152,9 @@ protected:
 
     // The queue of encode work items waiting for free buffers in the input convertor.
     std::queue<std::unique_ptr<C2Work>> mInputConverterQueue;
+    // Indices of work items whose client input buffer was released right after conversion, while
+    // the converted copy is still queued on the device.
+    std::set<uint64_t> mConvertedInputsInUse;
     // An input format convertor will be used if the device doesn't support the video's format.
     std::unique_ptr<FormatConverter> mInputFormatConverter;
 

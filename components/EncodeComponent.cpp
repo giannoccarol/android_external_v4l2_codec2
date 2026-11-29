@@ -498,12 +498,20 @@ void EncodeComponent::queueTask(std::unique_ptr<C2Work> work) {
                 work->input.buffers.front()->data().graphicBlocks().front();
         if (mInputFormatConverter) {
             ALOGV("Converting input block (index: %" PRIu64 ")", index);
+            const C2Handle* const clientHandle = inputBlock.handle();
             c2_status_t status =
                     mInputFormatConverter->convertBlock(index, inputBlock, &inputBlock);
             if (status != C2_OK) {
                 ALOGE("Failed to convert input block (index: %" PRIu64 ")", index);
                 reportError(status);
                 return;
+            }
+            // The conversion has finished reading the client buffer, so give it back now rather
+            // than when the device returns the converted copy: the producer (a GL input surface)
+            // only has a few buffers and would otherwise wait for the encoder.
+            if (inputBlock.handle() != clientHandle) {
+                work->input.buffers.front().reset();
+                mConvertedInputsInUse.insert(index);
             }
         } else {
             // Android encoder framework reuses the same gpu buffers as
@@ -793,9 +801,13 @@ void EncodeComponent::flush() {
     }
     while (!mWorkQueue.empty()) {
         std::unique_ptr<C2Work> work = std::move(mWorkQueue.front());
-        // Return buffer to the input format convertor if required.
-        if (mInputFormatConverter && work->input.buffers.empty()) {
-            mInputFormatConverter->returnBlock(work->input.ordinal.frameIndex.peeku());
+        // Return the converted (or zero-copied) block of every work item that had an input buffer
+        // to the input format convertor. Work items without one (EOS) never took a block.
+        const uint64_t index = work->input.ordinal.frameIndex.peeku();
+        if (mInputFormatConverter &&
+            (mConvertedInputsInUse.erase(index) > 0 ||
+             (!work->input.buffers.empty() && work->input.buffers.front()))) {
+            mInputFormatConverter->returnBlock(index);
         }
         work->result = C2_NOT_FOUND;
         work->input.buffers.clear();
@@ -841,6 +853,7 @@ void EncodeComponent::onInputBufferDone(uint64_t index) {
     // We're done using the input block, release reference to return the block to the client.
     LOG_ASSERT(!work->input.buffers.empty());
     work->input.buffers.front().reset();
+    mConvertedInputsInUse.erase(index);
 
     // Return the block to the convertor if required. If we have buffers awaiting conversion, we can
     // now attempt to convert and encode them again.
@@ -977,6 +990,12 @@ bool EncodeComponent::isWorkDone(const C2Work& work) const {
 
     if (!work.input.buffers.empty() && work.input.buffers.front()) {
         ALOGV("Input buffer associated with work item %" PRIu64 " not returned yet",
+              work.input.ordinal.frameIndex.peeku());
+        return false;
+    }
+
+    if (mConvertedInputsInUse.count(work.input.ordinal.frameIndex.peeku())) {
+        ALOGV("Converted input of work item %" PRIu64 " not returned yet",
               work.input.ordinal.frameIndex.peeku());
         return false;
     }
