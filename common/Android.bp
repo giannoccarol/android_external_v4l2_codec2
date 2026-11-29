@@ -19,6 +19,7 @@ cc_library {
         "Common.cpp",
         "EncodeHelpers.cpp",
         "FormatConverter.cpp",
+        "GLConverter.cpp",
         "Fourcc.cpp",
         "H264.cpp",
         "H264NalParser.cpp",
@@ -35,6 +36,8 @@ cc_library {
     shared_libs: [
         "libchrome",
         "libcutils",
+        "libEGL",
+        "libGLESv2",
         "liblog",
         "libstagefright_foundation",
         "libui",
