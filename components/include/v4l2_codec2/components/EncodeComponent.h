@@ -6,6 +6,7 @@
 #define ANDROID_V4L2_CODEC2_COMPONENTS_ENCODE_COMPONENT_H
 
 #include <atomic>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -172,7 +173,8 @@ protected:
     // Maximum valid framerate for current output level and input frame size.
     uint32_t mMaxFramerate = std::numeric_limits<uint32_t>::max();
     // The timestamp of the last frame encoded, used to dynamically adjust the framerate.
-    std::optional<int64_t> mLastFrameTime;
+    // Timestamps of the latest input frames, to follow the rate they come at.
+    std::deque<int64_t> mFrameTimes;
 
     // Whether we need to extract and submit CSD (codec-specific data, e.g. H.264 SPS).
     bool mExtractCSD = false;
