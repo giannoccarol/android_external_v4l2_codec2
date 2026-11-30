@@ -707,7 +707,8 @@ bool EncodeComponent::updateEncodingParameters() {
     if (isH264Profile(outputProfile)) {
         C2Config::level_t outputLevel = mInterface->getOutputLevel();
         ui::Size inputSize = mInterface->getInputVisibleSize();
-        mMaxFramerate = maxFramerateForLevelH264(outputLevel, inputSize);
+        mMaxFramerate = std::max(maxFramerateForLevelH264(outputLevel, inputSize),
+                                 maxFramerateForLevelH264(C2Config::LEVEL_AVC_5_2, inputSize));
     }
 
     return true;
@@ -737,19 +738,24 @@ bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t 
         mInputLayout = std::move(*inputLayout);
     }
 
-    // Dynamically adjust framerate based on the frame's timestamp if required.
+    // Follow the rate frames come at, averaged over the latest kFramerateWindow frames so that
+    // jitter doesn't move it: the device scales its clock from the configured rate, and clients
+    // may configure 30 fps for high frame rate recordings too.
+    constexpr size_t kFramerateWindow = 16;
     constexpr int64_t kMaxFramerateDiff = 5;
-    if (mLastFrameTime && (timestamp > *mLastFrameTime)) {
+    if (!mFrameTimes.empty() && timestamp <= mFrameTimes.back()) mFrameTimes.clear();
+    mFrameTimes.push_back(timestamp);
+    if (mFrameTimes.size() > kFramerateWindow) mFrameTimes.pop_front();
+    if (mFrameTimes.size() >= 4) {
         int64_t newFramerate = std::max(
-                static_cast<int64_t>(std::round(1000000.0 / (timestamp - *mLastFrameTime))),
+                static_cast<int64_t>(std::round((mFrameTimes.size() - 1) * 1000000.0 /
+                                                (mFrameTimes.back() - mFrameTimes.front()))),
                 static_cast<int64_t>(1LL));
-        // Clients using input surface may exceed the maximum allowed framerate for the given
-        // profile. One of such examples is android.media.codec.cts.MediaCodecTest#testAbruptStop.
-        // To mitigate that, value is clamped to the maximum framerate for the given level and
-        // current frame size.
-        // See: b/362902868
+        // Clients using input surface may send frames faster than any real rate, e.g.
+        // android.media.codec.cts.MediaCodecTest#testAbruptStop (b/362902868), so the rate is
+        // clamped to what the highest level allows for the frame size.
         if (newFramerate > mMaxFramerate) {
-            ALOGW("Frames are coming too fast - new framerate (%" PRIi64
+            ALOGV("Frames are coming too fast - new framerate (%" PRIi64
                   ") would exceed the maximum value (%" PRIu32 ")",
                   newFramerate, mMaxFramerate);
             newFramerate = mMaxFramerate;
@@ -760,7 +766,6 @@ bool EncodeComponent::encode(C2ConstGraphicBlock block, uint64_t index, int64_t 
             mInterface->setFramerate(static_cast<uint32_t>(newFramerate));
         }
     }
-    mLastFrameTime = timestamp;
 
     // Update dynamic encoding parameters (bitrate, framerate, key frame) if requested.
     if (!updateEncodingParameters()) return false;
