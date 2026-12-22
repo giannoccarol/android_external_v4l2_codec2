@@ -2570,11 +2570,21 @@ const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Typ
     }
 
     DeviceInfos deviceInfos;
-    for (int i = 0; i < 10; ++i) {
+    // A camera pipeline can take more than ten nodes before the codec gets its own.
+    for (int i = 0; i < 64; ++i) {
         std::string path = base::StringPrintf("%s%d", kVideoDevicePattern, i);
 
         scoped_refptr<V4L2Device> device = V4L2Device::create();
         if (!device->openDevicePath(path, type)) {
+            continue;
+        }
+
+        // Leave out the nodes that only capture or only output.
+        v4l2_capability caps = {};
+        if (device->ioctl(VIDIOC_QUERYCAP, &caps) != 0 ||
+            !((caps.capabilities & V4L2_CAP_DEVICE_CAPS ? caps.device_caps : caps.capabilities) &
+              (V4L2_CAP_VIDEO_M2M | V4L2_CAP_VIDEO_M2M_MPLANE))) {
+            device->closeDevice();
             continue;
         }
 
