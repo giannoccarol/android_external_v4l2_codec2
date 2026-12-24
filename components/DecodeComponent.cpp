@@ -14,7 +14,10 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
+#include <numeric>
+#include <vector>
 
 #include <C2.h>
 #include <C2PlatformSupport.h>
@@ -277,6 +280,8 @@ void DecodeComponent::releaseTask() {
 
     mWeakThisFactory.InvalidateWeakPtrs();
     mDecoder = nullptr;
+    mRecentTimestamps.clear();
+    mFramerate = 0;
 }
 
 c2_status_t DecodeComponent::setListener_vb(const std::shared_ptr<C2Component::Listener>& listener,
@@ -475,6 +480,8 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
+    updateFramerate(work->input.ordinal.timestamp.peekll());
+
     if (!mPendingCsd.empty()) {
         std::optional<C2ConstLinearBlock> merged = prependPendingCsd(linearBlock);
         if (!merged) {
@@ -486,6 +493,31 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     }
 
     processWorkBuffer(bitstreamId, linearBlock);
+}
+
+void DecodeComponent::updateFramerate(int64_t timestampUs) {
+    // Containers often have no frame rate, or a wrong one: take it from the times of the frames.
+    // They come in decode order, so the median of the steps between the sorted ones.
+    if (mRecentTimestamps.size() == kNumRecentTimestamps) mRecentTimestamps.pop_front();
+    mRecentTimestamps.push_back(timestampUs);
+    if (mRecentTimestamps.size() < kNumRecentTimestamps) return;
+
+    std::vector<int64_t> steps(mRecentTimestamps.begin(), mRecentTimestamps.end());
+    std::sort(steps.begin(), steps.end());
+    std::adjacent_difference(steps.begin(), steps.end(), steps.begin());
+    steps.erase(steps.begin());
+    auto median = steps.begin() + steps.size() / 2;
+    std::nth_element(steps.begin(), median, steps.end());
+
+    float rate = std::max(*median > 0 ? 1000000.f / *median : 0.f, mIntfImpl->queryOperatingRate());
+    // In steps of five, with some slack: the 30.5 of a camera is not 35.
+    rate = std::min(rate, 1000.f);
+    const uint32_t framerate = 5 * static_cast<uint32_t>(std::ceil(rate * 0.95f / 5));
+    if (framerate == 0 || framerate == mFramerate) return;
+
+    ALOGV("%s(): %u -> %u", __func__, mFramerate, framerate);
+    mFramerate = framerate;
+    mDecoder->setFramerate(framerate);
 }
 
 std::optional<C2ConstLinearBlock> DecodeComponent::prependPendingCsd(
@@ -777,6 +809,7 @@ void DecodeComponent::flushTask() {
 
     mDecoder->flush();
     reportAbandonedWorks();
+    mRecentTimestamps.clear();
 
     // Pending EOS work will be abandoned here due to component flush if any.
     mIsDraining = false;

@@ -6,6 +6,7 @@
 #define ANDROID_V4L2_CODEC2_COMPONENTS_DECODE_COMPONENT_H
 
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <vector>
 #include <optional>
@@ -72,6 +73,8 @@ protected:
     // Copies the stream headers held from CSD works in front of a frame
     std::optional<C2ConstLinearBlock> prependPendingCsd(const C2ConstLinearBlock& linearBlock);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
+    // Tells |mDecoder| how many frames per second it has to keep up with.
+    void updateFramerate(int64_t timestampUs);
 
     // Get the buffer pool.
     std::unique_ptr<VideoFramePool> getVideoFramePool(const ui::Size& size,
@@ -111,6 +114,11 @@ protected:
     bool mMergeCsd = false;
     std::vector<uint8_t> mPendingCsd;
     std::shared_ptr<C2BlockPool> mCsdBlockPool;
+
+    // The times of the last frames, in decode order, and the rate |mDecoder| knows of
+    static constexpr size_t kNumRecentTimestamps = 16;
+    std::deque<int64_t> mRecentTimestamps;
+    uint32_t mFramerate = 0;
 
     std::unique_ptr<VideoDecoder> mDecoder;
     // The queue of works that haven't processed and sent to |mDecoder|.

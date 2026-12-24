@@ -406,6 +406,21 @@ void V4L2Decoder::drain(DecodeCB drainCb) {
     }
 }
 
+void V4L2Decoder::setFramerate(uint32_t framerate) {
+    ALOGV("%s(%u)", __func__, framerate);
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+
+    struct v4l2_streamparm parms;
+    memset(&parms, 0, sizeof(parms));
+    parms.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    parms.parm.output.timeperframe.numerator = 1;
+    parms.parm.output.timeperframe.denominator = framerate;
+    // Only a hint for the clock of the device: not every driver takes it.
+    if (mDevice->ioctl(VIDIOC_S_PARM, &parms) != 0) {
+        ALOGV("Setting framerate to %u failed", framerate);
+    }
+}
+
 void V4L2Decoder::pumpDecodeRequest() {
     ATRACE_CALL();
     ALOGV("%s()", __func__);

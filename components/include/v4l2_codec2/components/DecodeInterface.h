@@ -31,6 +31,8 @@ public:
     std::optional<VideoCodec> getVideoCodec() const { return mVideoCodec; }
 
     static uint32_t getOutputDelay(VideoCodec codec);
+    // Frames per second the client asked for, 0 if it did not.
+    float queryOperatingRate();
 
     size_t getInputBufferSize() const;
     c2_status_t queryColorAspects(
@@ -72,6 +74,8 @@ private:
     // The number of extra frames processed at one time by the component. Allows more input
     // buffers to be simultaneously enqueued.
     std::shared_ptr<C2PipelineDelayTuning> mPipelineDelay;
+    // The rate at which the client wants to decode, e.g. twice the frame rate at double speed.
+    std::shared_ptr<C2OperatingRateTuning> mOperatingRate;
     // The input codec profile and level. For now configuring this parameter is useless since
     // the component always uses fixed codec profile to initialize accelerator. It is only used
     // for the client to query supported profile and level values.

@@ -40,6 +40,8 @@ public:
     virtual void drain(DecodeCB drainCb) = 0;
     virtual void flush() = 0;
     virtual void setDroppedCb(DroppedCB) {}
+    // How many frames per second the device has to keep up with
+    virtual void setFramerate(uint32_t /* framerate */) {}
 };
 
 }  // namespace android

@@ -51,6 +51,7 @@ public:
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
     void drain(DecodeCB drainCb) override;
     void setDroppedCb(DroppedCB droppedCb) override { mDroppedCb = std::move(droppedCb); }
+    void setFramerate(uint32_t framerate) override;
     void flush() override;
 
 private:

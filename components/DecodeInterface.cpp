@@ -305,6 +305,12 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          .withConstValue(new C2PipelineDelayTuning(3))
                          .build());
 
+    addParameter(DefineParam(mOperatingRate, C2_PARAMKEY_OPERATING_RATE)
+                         .withDefault(new C2OperatingRateTuning(0.f))
+                         .withFields({C2F(mOperatingRate, value).any()})
+                         .withSetter(Setter<C2OperatingRateTuning>::NonStrictValueWithNoDeps)
+                         .build());
+
     addParameter(DefineParam(mInputMediaType, C2_PARAMKEY_INPUT_MEDIA_TYPE)
                          .withConstValue(AllocSharedString<C2PortMediaTypeSetting::input>(
                                  inputMime.c_str()))
@@ -434,6 +440,12 @@ DecodeInterface::DecodeInterface(const std::string& name,
 
 size_t DecodeInterface::getInputBufferSize() const {
     return mMaxInputSize->value;
+}
+
+float DecodeInterface::queryOperatingRate() {
+    C2OperatingRateTuning rate(0.f);
+    c2_status_t status = query({&rate}, {}, C2_MAY_BLOCK, nullptr);
+    return status == C2_OK ? rate.value : 0.f;
 }
 
 c2_status_t DecodeInterface::queryColorAspects(
